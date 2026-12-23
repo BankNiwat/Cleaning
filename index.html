@@ -352,6 +352,13 @@ th{ color: var(--ink-soft); font-weight:600; font-size:12px; }
 }
 .confirm-btn.no{ background: var(--card-bg); color: var(--ink); }
 .confirm-btn.yes{ background: var(--danger); color:#fff; border-color: var(--danger); }
+/* กล่องยืนยันต้องอยู่หน้าหน้าต่างจัดการเสมอ ไม่งั้นกดยืนยันลบไม่ได้ */
+#confirmOverlay, #adminPassOverlay{ z-index:2000; }
+.toast{ z-index:3000; }
+.emp-sync{ font-size:13px; line-height:1.6; border-radius:6px; padding:8px 12px; margin-bottom:10px; background:var(--paper); }
+.emp-sync.ok{ background:var(--done-bg); }
+.emp-sync.err{ background:var(--pending-bg); color:var(--danger); font-weight:600; }
+.add-emp-row button:disabled, .remove-emp:disabled{ opacity:.5; cursor:wait; }
 </style>
 </head>
 <body>
@@ -459,6 +466,7 @@ th{ color: var(--ink-soft); font-weight:600; font-size:12px; }
     <button class="modal-close" id="manageClose">✕</button>
     <h2>จัดการรายชื่อพนักงาน</h2>
     <div class="modal-sub">เพิ่มหรือลบชื่อพนักงานที่แสดงในสมุดบันทึก</div>
+    <div class="emp-sync" id="empSync"></div>
     <ul class="emp-list" id="empList"></ul>
     <div class="add-emp-row">
       <input type="text" id="newEmpInput" placeholder="พิมพ์ชื่อพนักงานใหม่">
@@ -484,6 +492,13 @@ th{ color: var(--ink-soft); font-weight:600; font-size:12px; }
 
 <script src="https://cdnjs.cloudflare.com/ajax/libs/firebase/12.15.0/firebase-app-compat.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/firebase/12.15.0/firebase-firestore-compat.min.js"></script>
+<script>
+/* ถ้าโหลด Firebase จาก cdnjs ไม่ได้ ให้โหลดจากเซิร์ฟเวอร์ของ Google แทน */
+if(!window.firebase || !firebase.firestore){
+  document.write('<script src="https://www.gstatic.com/firebasejs/12.15.0/firebase-app-compat.js"><\/script>');
+  document.write('<script src="https://www.gstatic.com/firebasejs/12.15.0/firebase-firestore-compat.js"><\/script>');
+}
+</script>
 <script>
 /* ======================================================================
    ตั้งค่า Firebase (Firestore) สำหรับซิงก์ข้อมูลข้ามเครื่อง
@@ -697,18 +712,6 @@ async function loadEmployeeNotes(){
   EMPLOYEE_NOTES = await fetchEmployeeNotes();
 }
 
-async function fetchEmployees(){
-  if(!firebaseReady) return null;
-  try{
-    const snap = await db.collection('config').doc('employees').get();
-    return snap.exists ? (snap.data().list || null) : null;
-  }catch(e){ console.error(e); return null; }
-}
-async function saveEmployeesList(){
-  if(!firebaseReady) return;
-  try{ await db.collection('config').doc('employees').set({list: EMPLOYEES}); }
-  catch(e){ console.error(e); showToast('บันทึกรายชื่อพนักงานไม่สำเร็จ: ' + e.message, true); }
-}
 async function fetchDayDoc(dateStr){
   if(!firebaseReady) return null;
   try{
@@ -798,9 +801,111 @@ async function saveZonesList(){
 }
 
 /* ---------------- Employee management ---------------- */
-async function loadEmployees(){
-  const list = await fetchEmployees();
-  EMPLOYEES = (list && list.length) ? list : [...DEFAULT_EMPLOYEES];
+/* รายชื่อพนักงานตัวจริงอยู่ที่ Firestore: config/employees
+   - ฟังการเปลี่ยนแปลงตลอดเวลา ทุกเครื่องจึงเห็นรายชื่อล่าสุดโดยไม่ต้องรีเฟรช
+   - เพิ่ม/ลบ จะอ่านรายชื่อล่าสุดจากเซิร์ฟเวอร์ก่อนแก้ แล้วรอยืนยันว่าบันทึกสำเร็จจึงแสดงผล */
+const EMP_CACHE_KEY = 'cleaning_employees_v1';
+let empBusy = false;
+let empSync = { state:'loading', msg:'กำลังโหลดรายชื่อจาก Firebase...' };
+
+function readEmpCache(){
+  try{
+    const list = JSON.parse(localStorage.getItem(EMP_CACHE_KEY));
+    return Array.isArray(list) ? list : null;
+  }catch(e){ return null; }
+}
+function setEmpSync(state, msg){
+  empSync = { state, msg };
+  const el = document.getElementById('empSync');
+  el.className = 'emp-sync ' + state;
+  el.textContent = msg;
+}
+function empErrorText(e){
+  const code = (e && e.code) || '';
+  if(code === 'permission-denied') return 'Firebase ไม่อนุญาตให้อ่านหรือบันทึก ให้ตรวจ Firestore Rules (อาจหมดอายุ)';
+  if(code === 'resource-exhausted') return 'ใช้งาน Firebase เกินโควตาของวันนี้';
+  if(code === 'unavailable' || code === 'timeout') return 'เชื่อมต่อ Firebase ไม่ได้ ให้ตรวจอินเทอร์เน็ตแล้วลองใหม่';
+  if(code === 'no-firebase') return 'โหลดระบบ Firebase ไม่สำเร็จ ให้รีเฟรชหน้าแล้วลองใหม่';
+  return (e && e.message) || 'ไม่ทราบสาเหตุ';
+}
+function applyEmployees(list){
+  const changed = JSON.stringify(list) !== JSON.stringify(EMPLOYEES);
+  EMPLOYEES = [...list];
+  try{ localStorage.setItem(EMP_CACHE_KEY, JSON.stringify(EMPLOYEES)); }catch(e){}
+  renderEmpList();
+  if(!changed || !dayData) return;
+  EMPLOYEES.forEach(name => {
+    if(!dayData[name]) dayData[name] = {status:'pending', photoURL:null, time:null, comment:null};
+  });
+  // ถ้ากำลังพิมพ์โน้ตค้างอยู่ ยังไม่วาดหน้าใหม่ เพื่อไม่ให้ข้อความที่พิมพ์หาย
+  if(!document.querySelector('#content textarea')) renderDaily();
+  refreshZonesIfActive();
+  if(currentView === 'monthly') loadMonth(calYear, calMonth);
+}
+function loadEmployees(){
+  EMPLOYEES = readEmpCache() || [...DEFAULT_EMPLOYEES];
+  if(!firebaseReady){
+    setEmpSync('err', '⚠️ ' + empErrorText({code:'no-firebase'}));
+    return Promise.resolve();
+  }
+  return new Promise(resolve => {
+    setTimeout(resolve, 8000); // เน็ตช้า: แสดงรายชื่อที่จำไว้ก่อน แล้วอัปเดตเองเมื่อข้อมูลมาถึง
+    db.collection('config').doc('employees').onSnapshot({ includeMetadataChanges:true }, snap => {
+      const fromCache = snap.metadata.fromCache;
+      const list = snap.exists ? snap.data().list : null;
+      if(Array.isArray(list)) applyEmployees(list);
+      else if(!fromCache) applyEmployees(DEFAULT_EMPLOYEES); // ยังไม่เคยบันทึกรายชื่อบน Firebase
+      if(fromCache) setEmpSync('loading', 'กำลังเชื่อมต่อ Firebase... (แสดงรายชื่อที่จำไว้ในเครื่อง)');
+      else setEmpSync('ok', '✓ รายชื่อตรงกับที่บันทึกบน Firebase');
+      if(!fromCache || Array.isArray(list)) resolve();
+    }, err => {
+      console.error(err);
+      setEmpSync('err', '⚠️ ' + empErrorText(err));
+      showToast('โหลดรายชื่อพนักงานไม่สำเร็จ: ' + empErrorText(err), true);
+      resolve();
+    });
+  });
+}
+// แก้รายชื่อบนเซิร์ฟเวอร์โดยอิงรายชื่อล่าสุดเสมอ คืนค่ารายชื่อที่บันทึกสำเร็จแล้ว
+async function updateEmployees(change){
+  if(!firebaseReady) throw { code:'no-firebase' };
+  if(navigator.onLine === false) throw { code:'unavailable' };
+  const ref = db.collection('config').doc('employees');
+  let timer;
+  const save = db.runTransaction(async tx => {
+    const snap = await tx.get(ref);
+    const current = snap.exists && Array.isArray(snap.data().list) ? snap.data().list : [...DEFAULT_EMPLOYEES];
+    const next = change([...current]);
+    tx.set(ref, { list: next, updatedAt: Date.now() });
+    return next;
+  });
+  const timeout = new Promise((_, reject) => { timer = setTimeout(() => reject({ code:'timeout' }), 15000); });
+  try{ return await Promise.race([save, timeout]); }
+  finally{ clearTimeout(timer); }
+}
+async function runEmployeeChange(change, okMsg){
+  if(empBusy) return false;
+  empBusy = true;
+  const addBtn = document.getElementById('addEmpBtn');
+  addBtn.disabled = true;
+  setEmpSync('loading', 'กำลังบันทึก...');
+  renderEmpList();
+  try{
+    const list = await updateEmployees(change);
+    applyEmployees(list);
+    setEmpSync('ok', '✓ ' + okMsg);
+    showToast(okMsg);
+    return true;
+  }catch(e){
+    console.error(e);
+    setEmpSync('err', '⚠️ ยังไม่ได้บันทึก: ' + empErrorText(e));
+    showToast('บันทึกรายชื่อพนักงานไม่สำเร็จ: ' + empErrorText(e), true);
+    return false;
+  }finally{
+    empBusy = false;
+    addBtn.disabled = false;
+    renderEmpList();
+  }
 }
 function renderEmpList(){
   const ul = document.getElementById('empList');
@@ -809,31 +914,24 @@ function renderEmpList(){
     return;
   }
   ul.innerHTML = EMPLOYEES.map(name => `
-    <li><span>${name}</span><button class="remove-emp" data-name="${name}" title="ลบ">✕</button></li>
+    <li><span>${escapeHtml(name)}</span><button class="remove-emp" data-name="${escapeHtml(name)}" title="ลบ" ${empBusy ? 'disabled' : ''}>✕</button></li>
   `).join('');
   ul.querySelectorAll('.remove-emp').forEach(btn => btn.addEventListener('click', () => removeEmployee(btn.dataset.name)));
 }
 async function addEmployee(){
   const input = document.getElementById('newEmpInput');
-  const name = input.value.trim();
-  if(!name) return;
+  const name = input.value.trim().replace(/\s+/g, ' ');
+  if(!name || empBusy) return;
+  if(/[<>"'&\\]/.test(name)){ showToast('ชื่อห้ามมีเครื่องหมาย < > " \' & \\', true); return; }
   if(EMPLOYEES.includes(name)){ showToast('มีชื่อนี้อยู่แล้ว', true); return; }
-  EMPLOYEES.push(name);
-  input.value = '';
-  renderEmpList();
-  await saveEmployeesList();
-  if(dayData && !dayData[name]) dayData[name] = {status:'pending', photoURL:null, time:null, comment:null};
-  renderDaily();
-  refreshZonesIfActive();
+  const ok = await runEmployeeChange(list => list.includes(name) ? list : [...list, name], `เพิ่ม "${name}" และบันทึกแล้ว`);
+  if(ok) input.value = '';
 }
 async function removeEmployee(name){
+  if(empBusy) return;
   const ok = await showConfirm(`ลบ "${name}" ออกจากรายชื่อพนักงาน?\nประวัติเก่าของ ${name} จะยังถูกเก็บไว้`);
   if(!ok) return;
-  EMPLOYEES = EMPLOYEES.filter(n => n !== name);
-  renderEmpList();
-  await saveEmployeesList();
-  renderDaily();
-  refreshZonesIfActive();
+  await runEmployeeChange(list => list.filter(n => n !== name), `ลบ "${name}" และบันทึกแล้ว`);
 }
 
 /* ---------------- Zone (พื้นที่) management ---------------- */
@@ -1386,8 +1484,8 @@ function renderZones(){
   } else {
     let html = '<div class="zone-grid">';
     ZONES.forEach((zoneName, zIdx) => {
-      const empIdx = ((zIdx - pIdx) % ZONES.length + ZONES.length) % ZONES.length;
-      const assigned = empIdx < EMPLOYEES.length ? EMPLOYEES[empIdx] : null;
+      // แสดงทุกคนที่ได้พื้นที่นี้ (สูตรเดียวกับการ์ดรายวัน) เผื่อพนักงานมากกว่าจำนวนพื้นที่
+      const assigned = EMPLOYEES.filter((_, i) => (i + pIdx) % ZONES.length === zIdx).join(', ');
       html += `
         <div class="zone-card">
           <div class="zone-num">${zIdx+1}</div>
